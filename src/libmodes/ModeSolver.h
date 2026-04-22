@@ -85,6 +85,7 @@ namespace NCPA {
             bool write_modes;
             bool Nby2Dprop;
             bool use_WKB;
+            bool use_gravity;
             bool wvnum_filter_flg;
             bool z_min_specified;
             bool append_dispersion_file;

@@ -9,6 +9,8 @@
 
 #include <gsl/gsl_interp.h>
 #include <gsl/gsl_spline.h>
+#include <gsl/gsl_multifit.h>
+#include <array>
 
 #include <complex>
 #include <cstdio>
@@ -56,6 +58,7 @@ namespace NCPA {
         Nby2Dprop              = param->getBool( "multiprop" );
         // this->use_WKB          = !param->getBool( "turnoff_WKB" );
         this->use_WKB          = param->getBool( "use_WKB" );
+        this->use_gravity      = param->getBool( "use_gravity");
         write_lossless         = param->getBool( "write_lossless" );
         z_min_specified        = param->wasFound( "zground_km" );
         user_tag               = param->getString( "filetag" );
@@ -297,6 +300,7 @@ namespace NCPA {
         printf( "      write_speeds flag : %d\n", write_speeds );
         printf( "       write_modes flag : %d\n", write_modes );
         printf( "         multiprop flag : %d\n", Nby2Dprop );
+        printf( "           gravity flag : %d\n", use_gravity );
         printf( "           use_WKB flag : %d\n", use_WKB );
         printf( "    atmospheric profile : %s\n", atmosfile.c_str() );
         if (!dispersion_file.empty()) {
@@ -398,7 +402,7 @@ namespace NCPA {
                 //
                 getModalTrace( Nz_grid, z_min, sourceheight, receiverheight,
                                dz, atm_profile, admittance, freq, azi, diag,
-                               &k_min, &k_max, use_WKB, c_eff );
+                               &k_min, &k_max, use_WKB, use_gravity, c_eff );
 
                 // if wavenumber filtering is on, redefine k_min, k_max
                 if (wvnum_filter_flg) {
@@ -598,34 +602,87 @@ namespace NCPA {
         return 0;
     }  // end of computeModes()
 
-    auto smooth_vector_boxcar = [](const std::vector<double> &yin,
-                                std::vector<double> &yout,
-                                int half_width_pts) {
-        int n = static_cast<int>(yin.size());
-        yout.resize(n);
+    auto fit_phi_rational_ls = [](const std::vector<double> &xkm,
+                                    const std::vector<double> &phi_data,
+                                    std::array<double, 4> &A,
+                                    std::array<double, 4> &B) {
+        const size_t n = xkm.size();
+        const size_t p = 8;
 
-        if (half_width_pts <= 0 || n == 0) {
-            yout = yin;
-            return;
+        gsl_matrix *X = gsl_matrix_alloc(n, p);
+        gsl_vector *y = gsl_vector_alloc(n);
+        gsl_vector *c = gsl_vector_alloc(p);
+        gsl_matrix *cov = gsl_matrix_alloc(p, p);
+
+        for (size_t i = 0; i < n; ++i) {
+            const double x  = xkm[i];
+            const double x2 = x * x;
+            const double x3 = x2 * x;
+            const double x4 = x3 * x;
+            const double ph = phi_data[i];
+
+            // phi * (1 + B1 x + ... + B4 x^4) = A1 x + ... + A4 x^4
+            // => [x x^2 x^3 x^4 -phi*x -phi*x^2 -phi*x^3 -phi*x^4] c = phi
+            gsl_matrix_set(X, i, 0, x);
+            gsl_matrix_set(X, i, 1, x2);
+            gsl_matrix_set(X, i, 2, x3);
+            gsl_matrix_set(X, i, 3, x4);
+            gsl_matrix_set(X, i, 4, -ph * x);
+            gsl_matrix_set(X, i, 5, -ph * x2);
+            gsl_matrix_set(X, i, 6, -ph * x3);
+            gsl_matrix_set(X, i, 7, -ph * x4);
+
+            gsl_vector_set(y, i, ph);
         }
 
-        for (int j = 0; j < n; ++j) {
-            int j0 = std::max(0, j - half_width_pts);
-            int j1 = std::min(n - 1, j + half_width_pts);
+        double chisq = 0.0;
+        gsl_multifit_linear_workspace *work = gsl_multifit_linear_alloc(n, p);
+        gsl_multifit_linear(X, y, c, cov, &chisq, work);
 
-            double sum = 0.0;
-            for (int k = j0; k <= j1; ++k) {
-                sum += yin[k];
-            }
-            yout[j] = sum / static_cast<double>(j1 - j0 + 1);
+        for (int k = 0; k < 4; ++k) {
+            A[k] = gsl_vector_get(c, k);
+            B[k] = gsl_vector_get(c, k + 4);
         }
+
+        gsl_multifit_linear_free(work);
+        gsl_matrix_free(X);
+        gsl_vector_free(y);
+        gsl_vector_free(c);
+        gsl_matrix_free(cov);
+    };
+
+    auto eval_phi_rational = [](double xkm,
+                                const std::array<double, 4> &A,
+                                const std::array<double, 4> &B,
+                                double &phi,
+                                double &phi_x,
+                                double &phi_xx) {
+        const double x  = xkm;
+        const double x2 = x * x;
+        const double x3 = x2 * x;
+        const double x4 = x3 * x;
+
+        const double N   = A[0]*x + A[1]*x2 + A[2]*x3 + A[3]*x4;
+        const double D   = 1.0 + B[0]*x + B[1]*x2 + B[2]*x3 + B[3]*x4;
+
+        const double N1  = A[0] + 2.0*A[1]*x + 3.0*A[2]*x2 + 4.0*A[3]*x3;
+        const double D1  = B[0] + 2.0*B[1]*x + 3.0*B[2]*x2 + 4.0*B[3]*x3;
+
+        const double N2  = 2.0*A[1] + 6.0*A[2]*x + 12.0*A[3]*x2;
+        const double D2  = 2.0*B[1] + 6.0*B[2]*x + 12.0*B[3]*x2;
+
+        const double F   = N1*D - N*D1;
+
+        phi   = N / D;
+        phi_x = F / (D*D);
+        phi_xx = ((N2*D - N*D2)*D - 2.0*F*D1) / (D*D*D);
     };
 
     // DV 20130827: new getModalTrace() to output the effective sound speed
     int NCPA::ESSModeSolver::getModalTrace(
         int nz, double z_min, double sourceheight, double receiverheight,
         double dz, Atmosphere1D *p, double admittance, double freq, double azi,
-        double *diag, double *k_min, double *k_max, bool use_WKB,
+        double *diag, double *k_min, double *k_max, bool use_WKB, bool use_gravity,
         double *ceffz ) {
         // use atmospherics input for the trace of the matrix.
         // the vector diag can be used to solve the modal problem
@@ -645,107 +702,106 @@ namespace NCPA {
 
         // double cz    = p->get( "_C0_", z_min );
         // double windz = p->get( "_WC_", z_min );
-        bool include_gravity = true;
         double g = 9.80665;
-
-        // density profile smoothing to avoid numerical noise
-        double smooth_len_z = (freq > 0.0) ? std::min(300.0 / freq, 5000.0) : 5000.0;
-        int half_width_pts = static_cast<int>(std::round(0.5 * smooth_len_z / dz));
 
         std::vector<double> cT(nz), beta(nz), N2(nz);
         std::vector<double> h(nz), h_z(nz), h_zz(nz), f(nz), f_z(nz);
-        std::vector<double> rho_z(nz), rho_z_sm(nz), rho_zz(nz), rho_zz_sm(nz);
+
+        std::vector<double> phi(nz), phi_z(nz), phi_zz(nz);
         std::vector<double> cT_z(nz), ceff_z(nz);
         std::vector<double> q(nz), q_z(nz), N2_z(nz);
 
-        if (include_gravity) {
-            gsl_interp_accel *acc_rho  = gsl_interp_accel_alloc();
+        if (use_gravity) {
             gsl_interp_accel *acc_cT   = gsl_interp_accel_alloc();
             gsl_interp_accel *acc_ceff = gsl_interp_accel_alloc();
             gsl_interp_accel *acc_hz   = gsl_interp_accel_alloc();
 
-            gsl_spline *spl_rho  = gsl_spline_alloc(gsl_interp_cspline, nz);
             gsl_spline *spl_cT   = gsl_spline_alloc(gsl_interp_cspline, nz);
             gsl_spline *spl_ceff = gsl_spline_alloc(gsl_interp_cspline, nz);
             gsl_spline *spl_hz   = gsl_spline_alloc(gsl_interp_cspline, nz);
+
+            std::vector<double> xkm(nz), phi_data(nz);
+            std::array<double, 4> Aphi, Bphi;
 
             for (i = 0; i < nz; ++i) {
                 ceffz[i] = p->get("_CEFF_", Hgt[i]);
                 cT[i]    = p->get("_C0_", Hgt[i]);
                 beta[i]  = cT[i] / ceffz[i];
                 rho[i]   = p->get("RHO", Hgt[i]);
+                xkm[i] = Hgt[i] / 1000.0;
+            }
+
+            const double rho_ref = p->get("RHO", 0.0);
+            for (i = 0; i < nz; ++i) {
+                phi_data[i] = std::log(rho[i] / rho_ref);
+            }
+
+            // Least-squares rational fit to phi = ln(rho/rho_ref)
+            fit_phi_rational_ls(xkm, phi_data, Aphi, Bphi);
+
+            // Evaluate phi and its analytic derivatives
+            // phi_x, phi_xx are derivatives with respect to x = z[km]
+            // convert to derivatives with respect to z[m]
+            for (i = 0; i < nz; ++i) {
+                double phi_x = 0.0, phi_xx = 0.0;
+                eval_phi_rational(xkm[i], Aphi, Bphi, phi[i], phi_x, phi_xx);
+
+                phi_z[i]  = phi_x  / 1000.0;
+                phi_zz[i] = phi_xx / 1.0e6;
             }
 
             // Build splines of primitive quantities
-            gsl_spline_init(spl_rho,  Hgt, rho, nz);
             gsl_spline_init(spl_cT,   Hgt, cT.data(),  nz);
             gsl_spline_init(spl_ceff, Hgt, ceffz,      nz);
 
             // Primitive derivatives
             for (i = 0; i < nz; ++i) {
-                rho_z[i]  = gsl_spline_eval_deriv(spl_rho,  Hgt[i], acc_rho);
-                rho_zz[i] = gsl_spline_eval_deriv2(spl_rho, Hgt[i], acc_rho);
-
                 cT_z[i]   = gsl_spline_eval_deriv(spl_cT,   Hgt[i], acc_cT);
                 ceff_z[i] = gsl_spline_eval_deriv(spl_ceff, Hgt[i], acc_ceff);
             }
 
-            // Smooth rho derivatives
-            smooth_vector_boxcar(rho_z, rho_z_sm, half_width_pts);
-            smooth_vector_boxcar(rho_zz, rho_zz_sm, half_width_pts);
-
             // Derived gravity quantities
+            double A, A_z;
             for (i = 0; i < nz; ++i) {
-                q[i]  = (omega * beta[i]) * (omega * beta[i]);
+                q[i]   = (omega * beta[i]) * (omega * beta[i]);
                 q_z[i] = 2.0 * q[i] * (cT_z[i] / cT[i] - ceff_z[i] / ceffz[i]);
 
-                N2[i] = -g * (rho_z_sm[i] / rho[i] + g / (cT[i] * cT[i]));
-
-                N2_z[i] = -g * (
-                              rho_zz_sm[i] / rho[i]
-                            - (rho_z_sm[i] * rho_z_sm[i]) / (rho[i] * rho[i])
-                            - 2.0 * g * cT_z[i] / (cT[i] * cT[i] * cT[i])
-                          );
+                N2[i]   = -g * (phi_z[i] + g / (cT[i] * cT[i]));
+                N2_z[i] = -g * (phi_zz[i] - 2.0 * g * cT_z[i] / (cT[i] * cT[i] * cT[i]));
 
                 h[i] = rho[i] * (q[i] - N2[i]) / q[i];
+                
                 f[i] = rho[i] * g / (cT[i] * cT[i]);
+                f_z[i] = g * rho[i] * (phi_z[i] / (cT[i] * cT[i])
+                         - 2.0 * cT_z[i] / (cT[i] * cT[i] * cT[i]));
+                
+                // Analytic first derivative of h
+                A      = N2[i] / q[i];
+                A_z    = (N2_z[i] * q[i] - N2[i] * q_z[i]) / (q[i] * q[i]);
+                h_z[i] = rho[i] * (phi_z[i] * (1.0 - A) - A_z);
+            }          
 
-                f_z[i] = g * (
-                              rho_z_sm[i] / (cT[i] * cT[i])
-                            - 2.0 * rho[i] * cT_z[i] / (cT[i] * cT[i] * cT[i])
-                          );
-            }
-
-            // Analytic first derivative of h
-            for (i = 0; i < nz; ++i) {
-                double A   = N2[i] / q[i];
-                double A_z = (N2_z[i] * q[i] - N2[i] * q_z[i]) / (q[i] * q[i]);
-
-                h_z[i] = rho_z_sm[i] * (1.0 - A) - rho[i] * A_z;
-            }
-
-            // Spline h_z(z) and obtain h_zz from that
+            // spline h_z to obtain h_zz
             gsl_spline_init(spl_hz, Hgt, h_z.data(), nz);
             for (i = 0; i < nz; ++i) {
                 h_zz[i] = gsl_spline_eval_deriv(spl_hz, Hgt[i], acc_hz);
             }
 
-            // Optional ASCII debug output
-            std::ofstream gravdbg("terms_debug.dat");
-            gravdbg << "# z rho cT ceff beta rho_z rho_z_sm rho_zz rho_zz_sm cT_z ceff_z q q_z N2 N2_z h h_z h_zz f f_z\n";
+            std::ofstream term_debug("terms_debug.dat");
+            term_debug << "# z rho ln(rho)-data ln(rho)-interp dln(rho)/dz dln2(rho)/dz2 cT ceff cT_z ceff_z beta q q_z N2 N2_z h h_z h_zz f f_z\n";
             for (i = 0; i < nz; ++i) {
-                gravdbg
+                term_debug
                     << Hgt[i]    << " "
                     << rho[i]    << " "
+                    << phi_data[i]    << " "
+                    << phi[i]    << " "
+                    << phi_z[i]    << " "
+                    << phi_zz[i]   << " "
                     << cT[i]     << " "
                     << ceffz[i]  << " "
-                    << beta[i]   << " "
-                    << rho_z[i]  << " "
-                    << rho_z_sm[i]  << " "
-                    << rho_zz[i] << " "
-                    << rho_zz_sm[i] << " "
                     << cT_z[i]   << " "
                     << ceff_z[i] << " "
+                    << beta[i]   << " "
                     << q[i]      << " "
                     << q_z[i]    << " "
                     << N2[i]     << " "
@@ -756,14 +812,12 @@ namespace NCPA {
                     << f[i]      << " "
                     << f_z[i]    << "\n";
             }
-            gravdbg.close();
+            term_debug.close();
 
-            gsl_spline_free(spl_rho);
             gsl_spline_free(spl_cT);
             gsl_spline_free(spl_ceff);
             gsl_spline_free(spl_hz);
 
-            gsl_interp_accel_free(acc_rho);
             gsl_interp_accel_free(acc_cT);
             gsl_interp_accel_free(acc_ceff);
             gsl_interp_accel_free(acc_hz);         
@@ -775,11 +829,9 @@ namespace NCPA {
         *k_min    = omega / ceffmax;
 
         // write modal trace to file to check differences
-        std::ofstream agw_debug;
-        if (include_gravity) {
-            agw_debug.open("agw_trace_debug.dat");
-            agw_debug << "# z(km) diagonal_agw diagonal_acoustic\n";
-        }
+        std::ofstream modal_trace;
+        modal_trace.open("modal_trace.dat");
+        modal_trace << "# z(km) diagonal_modal_matrix diagonal_infrasound_approximation\n";
 
         for (i = 0; i < nz; i++) {
             ceffz[ i ] = p->get( "_CEFF_", Hgt[ i ] );
@@ -787,7 +839,7 @@ namespace NCPA {
             // approximation
             // rho_factor is 1/2*rho_0"/rho_0 - 3/4*(rho_0')^2/rho_0^2
 
-            if (!include_gravity) {
+            if (!use_gravity) {
                 diag[i] = pow(omega / ceffz[i], 2);
             } else {
                 double term1 = h[i] / (2.0 * pow(rho[i], 2)) * h_zz[i];
@@ -797,12 +849,11 @@ namespace NCPA {
                 double term5 = -h[i] * g / pow(rho[i] * cT[i], 2) * h_z[i];
 
                 diag[i] = term1 + term2 + term3 + term4 + term5;
-
-                agw_debug
-                    << Hgt[i]      << " "
-                    << diag[i]        << " "
-                    << pow(omega/ceffz[i], 2)      << "\n";
             }
+            modal_trace
+                << Hgt[i]   << " "
+                << diag[i]  << " "
+                << pow(omega/ceffz[i], 2)      << "\n";
             
             if (ceffz[ i ] < ceffmin) {
                 ceffmin = ceffz[ i ];  // approximation to find minimum sound
@@ -818,7 +869,7 @@ namespace NCPA {
 
             // z_km += dz_km;
         }
-        agw_debug.close();
+        modal_trace.close();
 
         bnd_cnd = ( 1. / ( dz * admittance + 1 ) )
                 / ( pow( dz, 2 ) );  // bnd cnd assuming centered fd

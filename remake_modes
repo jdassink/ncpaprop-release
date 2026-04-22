@@ -1,3 +1,5 @@
+#rm src/atmosphere/*.a src/modess/*.o src/modess/Modess
 rm src/modess/*.o src/modess/Modess
+#make atmosphere
 make libmodes
 make modess

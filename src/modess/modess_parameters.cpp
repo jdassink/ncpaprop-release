@@ -15,7 +15,7 @@ void NCPA::configure_modess_parameter_set( NCPA::ParameterSet *ps ) {
 
 	// Add header instructions
 	ps->addHeaderTextVerbatim("----------------------------------------------------------------------------");
-	ps->addHeaderTextVerbatim("|                             NCPA Infrasound                              |");
+	ps->addHeaderTextVerbatim("|                             NCPA Acoustic-Gravity waves                  |");
 	ps->addHeaderTextVerbatim("|                               Normal Modes                               |");
 	ps->addHeaderTextVerbatim("|         Single Frequency - Effective Sound Speed Approximation           |");
 	ps->addHeaderTextVerbatim("|                    Attenuation added perturbatively                      |");
@@ -164,6 +164,9 @@ void NCPA::configure_modess_parameter_set( NCPA::ParameterSet *ps ) {
 
 	ps->addParameter( new NCPA::FlagParameter( "Lamb_wave_BC" ) );
 	ps->addParameterDescription( "Flags", "--Lamb_wave_BC", "Use admittance = -1/2*dln(rho)/dz" );
+
+	ps->addParameter( new NCPA::FlagParameter( "use_gravity" ) );
+	ps->addParameterDescription( "Flags", "--use_gravity", "Include effects of gravity (acoustic-gravity waves)" );
 
 	ps->addParameter( new NCPA::FlagParameter( "turnoff_WKB" ) );
 	ps->addParameterDescription( "Flags", "--turnoff_WKB", "Turn off the WKB least phase speed estimation [deprecated; this is now the default]" );

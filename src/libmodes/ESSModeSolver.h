@@ -69,7 +69,8 @@ namespace NCPA {
                                NCPA::Atmosphere1D *p, double admittance,
                                double freq, double azi, double *diag,
                                double *k_min, double *k_max, bool use_WKB,
-                               bool use_gravity, double *c_eff );
+                               bool use_gravity, double *c_eff,
+                               double *_h_ );
             void getModalStarter( int nz, int select_modes, double dz,
                                   double freq, double z_src, double z_rcv,
                                   double *rho, std::complex<double> *k_pert,

@@ -329,10 +329,11 @@ namespace NCPA {
         int select_modes, nev, it, fi;
         double dz, admittance, rng_step;
         double k_min, k_max;
-        double *diag, *k2, *k_s, **v, **v_s;
+        double *diag, *_h_, *k2, *k_s, **v, **v_s;
         complex<double> *k_pert;
 
         diag = new double[ Nz_grid ];
+        _h_  = new double[ Nz_grid ];
 
         k2     = new double[ NCPAPROP_MAX_MODES ];
         k_s    = new double[ NCPAPROP_MAX_MODES ];
@@ -402,7 +403,8 @@ namespace NCPA {
                 //
                 getModalTrace( Nz_grid, z_min, sourceheight, receiverheight,
                                dz, atm_profile, admittance, freq, azi, diag,
-                               &k_min, &k_max, use_WKB, use_gravity, c_eff );
+                               &k_min, &k_max, use_WKB, use_gravity, c_eff,
+                               _h_ );
 
                 // if wavenumber filtering is on, redefine k_min, k_max
                 if (wvnum_filter_flg) {
@@ -410,14 +412,22 @@ namespace NCPA {
                     k_max = 2 * PI * freq / c_min;
                 }
 
-                getNumberOfModes( Nz_grid, dz, diag, k_min, k_max, &nev );
+                // Use the acoustic approximation for counting modes
+                double omega = 2.0 * PI * freq;
+                double *diag_acoustic = new double[Nz_grid];
+                for (int i = 0; i < Nz_grid; ++i) {
+                    diag_acoustic[i] = pow(omega / c_eff[i], 2);
+                }
+
+                getNumberOfModes( Nz_grid, dz, diag_acoustic, k_min, k_max, &nev );
+                delete [] diag_acoustic;
 
                 printf(
                     "_________________________________________________________"
                     "_____________\n\n" );
                 printf(
-                    " -> Normal mode solution at %5.3f Hz and %5.2f deg (%d "
-                    "modes)...\n",
+                    " -> %s Normal Mode solution at %5.3f Hz and %5.2f deg (%d modes)...\n",
+                    use_gravity ? "AGW" : "Infrasound",
                     freq, azi, nev );
                 printf( " -> Discrete spectrum: %5.2f m/s to %5.2f m/s\n",
                         2 * PI * freq / k_max, 2 * PI * freq / k_min );
@@ -683,7 +693,7 @@ namespace NCPA {
         int nz, double z_min, double sourceheight, double receiverheight,
         double dz, Atmosphere1D *p, double admittance, double freq, double azi,
         double *diag, double *k_min, double *k_max, bool use_WKB, bool use_gravity,
-        double *ceffz ) {
+        double *ceffz, double *_h_ ) {
         // use atmospherics input for the trace of the matrix.
         // the vector diag can be used to solve the modal problem
         // also returns the bounds on the wavenumber spectrum, [k_min,k_max]
@@ -828,10 +838,17 @@ namespace NCPA {
         ceffmax   = ceffmin;    // initialize ceffmax
         *k_min    = omega / ceffmax;
 
+        // Prepare the h-function to be returned back to the main algorithm
+        if (_h_ != nullptr) {
+            for (i = 0; i < nz; ++i) {
+                _h_[i] = use_gravity ? h[i] : rho[i];
+            }
+        }
+
         // write modal trace to file to check differences
         std::ofstream modal_trace;
         modal_trace.open("modal_trace.dat");
-        modal_trace << "# z(km) diagonal_modal_matrix diagonal_infrasound_approximation\n";
+        modal_trace << "# z(km) diagonal_modal_matrix diagonal_infrasound_approximation h_function\n";
 
         for (i = 0; i < nz; i++) {
             ceffz[ i ] = p->get( "_CEFF_", Hgt[ i ] );
@@ -851,9 +868,10 @@ namespace NCPA {
                 diag[i] = term1 + term2 + term3 + term4 + term5;
             }
             modal_trace
-                << Hgt[i]   << " "
-                << diag[i]  << " "
-                << pow(omega/ceffz[i], 2)      << "\n";
+                << Hgt[ i ]   << " "
+                << diag[ i ]  << " "
+                << pow(omega/ceffz[ i ], 2)  << " "
+                << _h_[ i ]      << "\n";
             
             if (ceffz[ i ] < ceffmin) {
                 ceffmin = ceffz[ i ];  // approximation to find minimum sound
